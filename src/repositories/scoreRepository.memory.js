@@ -96,7 +96,7 @@ export class ScoreRepositoryMemory {
       bestPoints: own.reduce((max, s) => Math.max(max, s.points || 0), 0),
       maxSector: own.reduce((max, s) => Math.max(max, s.sector || 1), 0),
       totalDurationMs: own.reduce((acc, s) => acc + (s.durationMs || 0), 0),
-      dailyMatches: own.filter((s) => s.isDaily).length,
+      dailyMatches: own.filter((s) => s.isDaily).length, // isDaily lo decide el servidor al guardar (ScoreService)
       playedDays: [...days].sort(),
       recent: chronological.slice(-recentLimit).map((s) => ({
         points: s.points,

@@ -6,6 +6,10 @@ import { UserRepositoryMemory } from '../src/repositories/userRepository.memory.
 import { ScoreRepositoryMemory } from '../src/repositories/scoreRepository.memory.js';
 import { UserService } from '../src/services/userService.js';
 import { ScoreService, computePlayStreaks } from '../src/services/scoreService.js';
+import { ChallengeService } from '../src/services/challengeService.js';
+import { ScoreRepositoryPg } from '../src/repositories/scoreRepository.pg.js';
+
+const CHALLENGE_SECRET = 'unit-test-challenge-secret';
 
 const PASSWORD = 'marine-password-123';
 
@@ -39,6 +43,14 @@ describe('computePlayStreaks (rachas de días jugados)', () => {
     expect(computePlayStreaks(['2028-02-28', '2028-02-29', '2028-03-01'], '2028-03-01').currentStreak).toBe(3);
   });
 
+  it('descarta fechas imposibles en vez de convertirlas en otro día', () => {
+    expect(computePlayStreaks(['2026-02-31'], '2026-03-03')).toEqual({ currentStreak: 0, bestStreak: 0 });
+    // 2026-04-31 no existe: antes se contaba como 01/05 y mantenía viva la racha el 02/05
+    expect(computePlayStreaks(['2026-04-29', '2026-04-31'], '2026-05-02')).toEqual({ currentStreak: 0, bestStreak: 1 });
+    expect(computePlayStreaks(['2026-13-01', '2026-00-10', '2026-04-31'], '2026-05-01')).toEqual({ currentStreak: 0, bestStreak: 0 });
+    expect(computePlayStreaks(['2026-11-27'], '2026-11-31').currentStreak).toBe(0);
+  });
+
   it('no cuenta como viva una racha si "hoy" es anterior o no es válido', () => {
     expect(computePlayStreaks(['2026-11-27'], 'invalid').currentStreak).toBe(0);
     expect(computePlayStreaks(['2026-11-27'], '2026-11-25').currentStreak).toBe(0);
@@ -48,6 +60,7 @@ describe('computePlayStreaks (rachas de días jugados)', () => {
 describe('ScoreService.personalStats', () => {
   let userRepo;
   let scoreService;
+  let challengeService;
   let actor;
 
   async function playAt(iso, data, who = actor) {
@@ -60,7 +73,8 @@ describe('ScoreService.personalStats', () => {
     vi.setSystemTime(new Date('2026-11-20T10:00:00Z'));
     userRepo = new UserRepositoryMemory();
     const userService = new UserService(userRepo, { bcryptRounds: 4 });
-    scoreService = new ScoreService(new ScoreRepositoryMemory(userRepo));
+    challengeService = new ChallengeService({ secret: CHALLENGE_SECRET });
+    scoreService = new ScoreService(new ScoreRepositoryMemory(userRepo), { challengeService });
     const created = await userService.register({ email: 'stats@test.local', password: PASSWORD });
     actor = { id: created.id, role: 'user' };
   });
@@ -82,7 +96,8 @@ describe('ScoreService.personalStats', () => {
 
   it('agrega totales, media redondeada, máximos y desafíos diarios', async () => {
     await playAt('2026-11-25T10:00:00Z', { kills: 1, sector: 2 });                         // 100 pts
-    await playAt('2026-11-26T10:00:00Z', { kills: 1, sector: 5, isDaily: true });         // 100 pts
+    vi.setSystemTime(new Date('2026-11-26T10:00:00Z'));
+    await playAt('2026-11-26T10:00:00Z', { kills: 1, sector: 5, dailyChallenge: challengeService.today() }); // 100 pts
     await playAt('2026-11-27T10:00:00Z', { kills: 1, bonusPoints: 50, durationMs: 90_000, sector: 3 }); // 150 pts
 
     const stats = await scoreService.personalStats(actor);
@@ -97,6 +112,25 @@ describe('ScoreService.personalStats', () => {
     expect(stats.daysPlayed).toBe(3);
     expect(stats.currentStreak).toBe(3);
     expect(stats.bestStreak).toBe(3);
+  });
+
+  it('no se fía de un isDaily del cliente: solo cuenta el reto real de hoy', async () => {
+    vi.setSystemTime(new Date('2026-11-27T10:00:00Z'));
+    const today = challengeService.today();
+    await playAt('2026-11-27T10:00:00Z', { kills: 1, isDaily: true });                                    // campo inventado
+    await playAt('2026-11-27T10:01:00Z', { kills: 1, dailyChallenge: { date: today.date, seed: today.seed + 1 } }); // semilla falsa
+    await playAt('2026-11-27T10:02:00Z', { kills: 1, dailyChallenge: { date: '2026-11-26', seed: challengeService.semillaDe('2026-11-26') } }); // reto de ayer
+    await playAt('2026-11-27T10:03:00Z', { kills: 1, dailyChallenge: today });                            // el bueno
+    const stats = await scoreService.personalStats(actor);
+    expect(stats.matchesPlayed).toBe(4);
+    expect(stats.dailyMatches).toBe(1);
+    expect(stats.recent.map((r) => r.isDaily)).toEqual([false, false, false, true]);
+  });
+
+  it('sin servicio de desafío ninguna partida cuenta como diaria', async () => {
+    const plain = new ScoreService(new ScoreRepositoryMemory(userRepo));
+    const saved = await plain.submit(actor, { kills: 1, durationMs: 60_000, dailyChallenge: challengeService.today() });
+    expect(saved.isDaily).toBe(false);
   });
 
   it('cuenta varias partidas del mismo día como un único día de racha', async () => {
@@ -170,8 +204,9 @@ describe('GET /api/scores/mine/stats', () => {
   beforeEach(async () => {
     const userRepo = new UserRepositoryMemory();
     const userService = new UserService(userRepo, { bcryptRounds: 4 });
-    const scoreService = new ScoreService(new ScoreRepositoryMemory(userRepo));
-    app = createApp({ userService, scoreService, sessionSecret: 'unit-test-session-secret-long-enough', production: false, logger: pino({ level: 'silent' }) });
+    const challengeService = new ChallengeService({ secret: CHALLENGE_SECRET });
+    const scoreService = new ScoreService(new ScoreRepositoryMemory(userRepo), { challengeService });
+    app = createApp({ userService, scoreService, challengeService, sessionSecret: 'unit-test-session-secret-long-enough', production: false, logger: pino({ level: 'silent' }) });
     await userService.register({ email: 'api-stats@test.local', password: PASSWORD });
   });
 
@@ -191,8 +226,9 @@ describe('GET /api/scores/mine/stats', () => {
   it('devuelve las estadísticas del jugador autenticado sin exponer su email', async () => {
     const { agent } = await loggedAgent();
     const csrfRes = await agent.get('/api/auth/csrf');
+    const { body: dailyChallenge } = await agent.get('/api/challenge/today');
     const save = await agent.post('/api/scores').set('X-CSRF-Token', csrfRes.body.csrfToken)
-      .send({ kills: 7, bonusPoints: 30, durationMs: 45_000, sector: 4, isDaily: true, nickname: 'Doomguy' });
+      .send({ kills: 7, bonusPoints: 30, durationMs: 45_000, sector: 4, dailyChallenge, nickname: 'Doomguy' });
     expect(save.status).toBe(201);
 
     const response = await agent.get('/api/scores/mine/stats');
@@ -210,5 +246,55 @@ describe('GET /api/scores/mine/stats', () => {
     const response = await agent.get('/api/scores/mine');
     expect(response.status).toBe(200);
     expect(response.body.scores).toEqual([]);
+  });
+});
+
+describe('ScoreRepositoryPg.personalStats', () => {
+  function fakePool({ failOn } = {}) {
+    const queries = [];
+    let released = 0;
+    const client = {
+      async query(sql) {
+        queries.push(sql.trim().split(/\s+/).slice(0, 4).join(' '));
+        if (failOn && sql.includes(failOn)) throw new Error('fallo simulado');
+        if (sql.includes('WITH per_day')) {
+          return { rows: [{ matches_played: 2, total_kills: '5', total_points: '600', best_points: 400, max_sector: 3, total_duration_ms: '90000', daily_matches: 1, played_days: ['2026-11-26', '2026-11-27'] }] };
+        }
+        if (sql.includes('ORDER BY s.created_at DESC')) {
+          return { rows: [
+            { points: 400, kills: 4, sector: 3, is_daily: true, created_at: new Date('2026-11-27T10:00:00Z') },
+            { points: 200, kills: 1, sector: 1, is_daily: false, created_at: new Date('2026-11-26T10:00:00Z') }
+          ] };
+        }
+        return { rows: [] };
+      },
+      release() { released += 1; }
+    };
+    return { pool: { connect: async () => client, query: () => { throw new Error('debe usar la transacción'); } }, queries, released: () => released };
+  }
+
+  it('lee totales, días y partidas recientes dentro de una misma transacción de solo lectura', async () => {
+    const { pool, queries, released } = fakePool();
+    const stats = await new ScoreRepositoryPg(pool).personalStats('u1', { recentLimit: 10 });
+    expect(queries[0]).toBe('BEGIN ISOLATION LEVEL REPEATABLE');
+    expect(queries.at(-1)).toBe('COMMIT');
+    expect(queries).toHaveLength(4); // BEGIN, totales+días agrupados por día, recientes, COMMIT
+    expect(released()).toBe(1);
+    expect(stats).toEqual(expect.objectContaining({ matchesPlayed: 2, totalKills: 5, totalPoints: 600, dailyMatches: 1, playedDays: ['2026-11-26', '2026-11-27'] }));
+    expect(stats.recent.map((r) => r.points)).toEqual([200, 400]);
+  });
+
+  it('hace ROLLBACK y libera la conexión si falla una consulta', async () => {
+    const { pool, queries, released } = fakePool({ failOn: 'ORDER BY s.created_at DESC' });
+    await expect(new ScoreRepositoryPg(pool).personalStats('u1')).rejects.toThrow('fallo simulado');
+    expect(queries.at(-1)).toBe('ROLLBACK');
+    expect(queries).not.toContain('COMMIT');
+    expect(released()).toBe(1);
+  });
+
+  it('el esquema crea el índice (user_id, created_at DESC) para las partidas recientes', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const schema = await readFile(new URL('../sql/schema.sql', import.meta.url), 'utf8');
+    expect(schema).toMatch(/CREATE INDEX IF NOT EXISTS \w+ ON scores \(user_id, created_at DESC\)/);
   });
 });

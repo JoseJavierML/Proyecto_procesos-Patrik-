@@ -21,8 +21,10 @@ const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 function dayNumber(day) {
   if (typeof day !== 'string' || !DAY_RE.test(day)) return null;
   const [y, m, d] = day.split('-').map(Number);
-  const ms = Date.UTC(y, m - 1, d);
-  return Number.isFinite(ms) ? Math.round(ms / DAY_MS) : null;
+  const date = new Date(Date.UTC(y, m - 1, d));
+  // Date.UTC "corrige" fechas imposibles (2026-02-31 pasa a marzo): si no coincide al volver, se descarta
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return null;
+  return Math.round(date.getTime() / DAY_MS);
 }
 
 /**
@@ -47,12 +49,24 @@ export function computePlayStreaks(days, today) {
 }
 
 export class ScoreService {
-  constructor(scoreRepository, { maxKills = 100000 } = {}) {
+  constructor(scoreRepository, { maxKills = 100000, challengeService = null } = {}) {
     this.scoreRepository = scoreRepository;
     this.maxKills = maxKills;
+    this.challengeService = challengeService;
   }
 
-  async submit(actor, { kills, durationMs, bonusPoints = 0, nickname, sector = 1, isDaily = false } = {}) {
+  /**
+   * Una partida cuenta como desafío diario solo si se jugó con el reto de HOY:
+   * la fecha y la semilla que envía el cliente tienen que coincidir con las que calcula el servidor.
+   * No se acepta un `isDaily` suelto del cliente.
+   */
+  _isTodayChallenge(dailyChallenge) {
+    if (!this.challengeService || !dailyChallenge || typeof dailyChallenge !== 'object') return false;
+    const { date, seed } = this.challengeService.today();
+    return dailyChallenge.date === date && dailyChallenge.seed === seed;
+  }
+
+  async submit(actor, { kills, durationMs, bonusPoints = 0, nickname, sector = 1, dailyChallenge = null } = {}) {
     if (!actor?.id) throw unauthorized();
     if (!Number.isInteger(kills) || kills < 0 || kills > this.maxKills) {
       throw badRequest(`Las bajas deben ser un entero no negativo (máx. ${this.maxKills}).`, 'INVALID_KILLS');
@@ -82,7 +96,7 @@ export class ScoreService {
       durationMs,
       nickname: cleanNickname,
       sector: parsedSector,
-      isDaily: Boolean(isDaily)
+      isDaily: this._isTodayChallenge(dailyChallenge)
     });
   }
 
